@@ -33,14 +33,19 @@ const PR_AT_REST = 'held'
  * not in flight. A stuck PR at rest means its report is posted and no human has replied
  * (action `held`, LLP 0026/0027); a pending `stuck-report` or `unstick` is one tick of
  * real work and blocks like any other non-`held` action.
- * @param {{ backlog?: Array<{number?: number, title?: string}>, implementable?: Array<{number: number, slug?: string}>, changesets?: Array<{slug: string, action: string | null, reason?: string}>, prs?: Array<{number: number, action: string}>, issues?: Array<{number: number, state: string, via?: string}> }} obs
+ * @param {{ failures?: string[], backlog?: Array<{number?: number, title?: string}>, implementable?: Array<{number: number, slug?: string}>, changesets?: Array<{slug: string, action: string | null, reason?: string}>, prs?: Array<{number: number, action: string}>, issues?: Array<{number: number, state: string, via?: string}> }} obs
  * @returns {IdleState}
  * @ref LLP 0013#trigger [implements]
  * @ref LLP 0052#idle-extension [implements] — a change-set gap blocks idle
  */
-export function idleState({ backlog = [], implementable = [], changesets = [], prs = [], issues = [] } = {}) {
+export function idleState({ failures = [], backlog = [], implementable = [], changesets = [], prs = [], issues = [] } = {}) {
   /** @type {IdleBlocker[]} */
   const blockers = []
+  // A failed required read is unknown, never empty: it blocks idle outright.
+  // @ref LLP 0002#principle [constrained-by]
+  for (const f of failures) {
+    blockers.push({ family: 'observation', target: f, reason: 'observation-failed — could not be read, so rest cannot be certified' })
+  }
   for (const r of backlog) {
     blockers.push({ family: 'pipeline', target: `llp#${r.number ?? '?'}`, reason: 'uncovered request — needs a design' })
   }

@@ -13,9 +13,10 @@
  *
  * @param {{ changesets?: ChangeSetState[], prs?: Array<{number: number, head: string, action: string, stuck?: boolean}>, issues?: IssueFixState[] }} obs
  * @param {number} limit
+ * @param {string[]} [failures] required observations that failed; admission then stays closed and `used` is only the known lower bound
  * @returns {AdmissionState}
  */
-export function admissionState({ changesets = [], prs = [], issues = [] } = {}, limit = 4) {
+export function admissionState({ changesets = [], prs = [], issues = [] } = {}, limit = 4, failures = []) {
   /** @type {AdmissionSurface[]} */
   const active = []
   /** @type {AdmissionSurface[]} */
@@ -48,12 +49,25 @@ export function admissionState({ changesets = [], prs = [], issues = [] } = {}, 
   }
 
   const safeLimit = Number.isInteger(limit) && limit >= 0 ? limit : 4
+  if (failures.length) {
+    return {
+      limit: safeLimit,
+      used: active.length,
+      available: 0,
+      open: false,
+      known: false,
+      active,
+      frozen,
+      reason: `observation failed (${failures.join(', ')}) — used slots are a lower bound; admit no new branch or PR until a healthy observation`
+    }
+  }
   const available = Math.max(0, safeLimit - active.length)
   return {
     limit: safeLimit,
     used: active.length,
     available,
     open: available > 0,
+    known: true,
     active,
     frozen,
     reason: available > 0

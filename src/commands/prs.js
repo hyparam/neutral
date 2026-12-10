@@ -34,11 +34,12 @@ const OWN_HEAD_RE = /^(integration\/|fix\/issue-|autophagy\/)/
  * not completion, is what the label records.
  * @param {string} repo
  * @param {typeof run} [exec]
+ * @param {string[]} [failures] collects observation families that could not be read
  * @returns {Promise<Array<{number: number, head: string, base: string, isDraft: boolean, headSha: string, foreign: boolean, reviewOnly: boolean, adopted: boolean, canPush: boolean, stuck: boolean, queued: boolean, guidance: number, markAdopted: boolean, rung: string, action: string, reason: string, approved?: boolean, canFix?: boolean, previousReviewSha?: string, shipRisk?: string, shipRiskEvidence?: number, shipRiskEligible?: boolean, wouldAutomerge?: boolean}>>}
  */
-export async function collectPRs(repo, exec = run) {
+export async function collectPRs(repo, exec = run, failures) {
   const { maxReviewRounds, automerge, mergeQueue, shipRisk } = loadConfig(repo)
-  const open = await listOpenPRs(repo, exec)
+  const open = await listOpenPRs(repo, exec, failures)
   // Own by head-branch ownership; delegated only when a maintainer explicitly labelled it —
   // `neutral:adopt` for full heal (LLP 0025) or `neutral:review` for review-only (LLP 0032).
   const inScope = open.filter(p => OWN_HEAD_RE.test(p.headRefName) || p.labels.includes(ADOPT_LABEL) || p.labels.includes(REVIEW_LABEL))
@@ -46,7 +47,11 @@ export async function collectPRs(repo, exec = run) {
   const out = []
   for (const p of inScope) {
     const obs = await viewPR(repo, p.number, exec)
-    if (!obs) continue
+    if (!obs) {
+      // An enumerated PR whose health cannot be read is unknown, not absent.
+      if (failures && !failures.includes('PR health read')) failures.push('PR health read')
+      continue
+    }
     // A delegation label on an own PR is redundant — ownership wins.
     const own = OWN_HEAD_RE.test(obs.head)
     // The narrower grant wins when both labels are present (LLP 0032): review-only forces
@@ -90,7 +95,7 @@ export async function collectPRs(repo, exec = run) {
   // work-list self-terminates. Own heads are skipped for the same reason as at
   // enumeration: an adopt label on an own PR is redundant — ownership wins.
   // @ref LLP 0037#backstop [implements] — merged ∧ adopt ∧ ¬adopted → mark-adopted
-  for (const p of await listMergedAdoptPRs(repo, exec)) {
+  for (const p of await listMergedAdoptPRs(repo, exec, failures)) {
     if (OWN_HEAD_RE.test(p.headRefName) || !needsAdoptedLabel(p.labels)) continue
     out.push({
       number: p.number, head: p.headRefName, base: '', isDraft: false, headSha: '',

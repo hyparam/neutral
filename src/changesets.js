@@ -45,17 +45,18 @@ export function changeSetAction({ shipped, plan, tasks, hasOpenPR }) {
  * maintenance observation, used to tell `create-pr` from an in-flight rollup.
  * @param {string} repo
  * @param {typeof run} [exec]
- * @param {{ openHeads?: Set<string> }} [opts]
+ * @param {{ openHeads?: Set<string>, failures?: string[] }} [opts]
  * @returns {Promise<ChangeSetState[]>}
  */
-export async function collectChangeSets(repo, exec = run, { openHeads = new Set() } = {}) {
+export async function collectChangeSets(repo, exec = run, { openHeads = new Set(), failures } = {}) {
   const config = loadConfig(repo)
-  const mergedPRs = (await listPRHistory(repo, exec)).filter(p => p.state === 'MERGED')
+  const mergedPRs = (await listPRHistory(repo, exec, failures)).filter(p => p.state === 'MERGED')
   /** @type {string[]} */
   let branches
   try {
     branches = await integrationBranches(repo, exec)
   } catch {
+    if (failures && !failures.includes('integration branch list')) failures.push('integration branch list')
     return []
   }
   if (!branches.length) return []
