@@ -14,29 +14,54 @@ import { idleState } from '../idle.js'
 import { admissionState } from '../admission.js'
 import { loadConfig } from '../config.js'
 import { padStart } from '../format.js'
+import { checkRepositoryContext } from '../observation.js'
 
 /** @import { ChangeSetState, IdleBlocker, IssueFixState, Llp } from '../types.d.ts' */
 
 /**
  * Assemble the full observation: every gap in both families, plus the blockers view
- * (empty ⇔ neutral state). Each collector degrades to empty on git/gh failure, so the
- * report is offline-safe like its parts.
+ * (empty ⇔ neutral state). A collector that cannot read its ground truth (git/gh failure,
+ * malformed output, not a repository) never throws and never reads as an empty family:
+ * the failure is reported in `observationFailures` as an `observation` gap, so `neutral`
+ * is false and admission stays closed (LLP 0002).
  * @param {string} repo
  * @param {typeof run} [exec]
- * @returns {Promise<{ backlog: Llp[], implementable: Array<{number: number, slug: string, title: string}>, changesets: ChangeSetState[], prs: Awaited<ReturnType<typeof collectPRs>>, issues: IssueFixState[], admission: import('../types.d.ts').AdmissionState, neutral: boolean, gaps: IdleBlocker[] }>}
+ * @returns {Promise<{ backlog: Llp[], implementable: Array<{number: number, slug: string, title: string}>, changesets: ChangeSetState[], prs: Awaited<ReturnType<typeof collectPRs>>, issues: IssueFixState[], admission: import('../types.d.ts').AdmissionState, neutral: boolean, gaps: IdleBlocker[], observationFailed: boolean, observationFailures: string[] }>}
  */
 export async function collectObserve(repo, exec = run) {
   const { maxActiveWork } = loadConfig(repo)
-  const [{ backlog }, implementable, prs, issues] = await Promise.all([
-    collectBacklog(repo),
-    collectImplementable(repo, exec),
-    collectPRs(repo, exec),
-    collectIssues(repo, exec)
+  /** @type {string[]} */
+  const failures = []
+  await checkRepositoryContext(repo, failures, exec)
+  const [backlog, implementable, prs, issues] = await Promise.all([
+    guarded(failures, 'LLP backlog', async () => (await collectBacklog(repo)).backlog, /** @type {Llp[]} */ ([])),
+    guarded(failures, 'implementable designs', () => collectImplementable(repo, exec), []),
+    collectPRs(repo, exec, failures),
+    collectIssues(repo, exec, undefined, failures)
   ])
-  const changesets = await collectChangeSets(repo, exec, { openHeads: new Set(prs.map(p => p.head)) })
-  const { idle, blockers } = idleState({ backlog, implementable, changesets, prs, issues })
-  const admission = admissionState({ changesets, prs, issues }, maxActiveWork)
-  return { backlog, implementable, changesets, prs, issues, admission, neutral: idle, gaps: blockers }
+  const changesets = await collectChangeSets(repo, exec, { openHeads: new Set(prs.map(p => p.head)), failures })
+  const { idle, blockers } = idleState({ failures, backlog, implementable, changesets, prs, issues })
+  const admission = admissionState({ changesets, prs, issues }, maxActiveWork, failures)
+  return { backlog, implementable, changesets, prs, issues, admission, neutral: idle, gaps: blockers, observationFailed: failures.length > 0, observationFailures: failures }
+}
+
+/**
+ * Run a required read that reports failure by throwing; a throw becomes a recorded
+ * observation failure (fixed label, no raw error text) and the known-empty fallback.
+ * @template T
+ * @param {string[]} failures
+ * @param {string} label
+ * @param {() => Promise<T>} fn
+ * @param {T} fallback
+ * @returns {Promise<T>}
+ */
+export async function guarded(failures, label, fn, fallback) {
+  try {
+    return await fn()
+  } catch {
+    if (!failures.includes(label)) failures.push(label)
+    return fallback
+  }
 }
 
 /**
@@ -62,7 +87,7 @@ export async function observeCommand(repo, args, exec = run) {
   } else {
     const none = '  (none)'
     process.stdout.write(
-      (o.neutral ? 'observe: neutral state — no gaps\n' : `observe: ${o.gaps.length} gap(s)\n`) +
+      (o.observationFailed ? `observe: OBSERVATION FAILED (${o.observationFailures.join(', ')}) — state unknown, not neutral\n` : o.neutral ? 'observe: neutral state — no gaps\n' : `observe: ${o.gaps.length} gap(s)\n`) +
       `admission: ${o.admission.used}/${o.admission.limit} active, ${o.admission.available} available — ${o.admission.open ? 'OPEN' : 'PAUSED'}\n` +
       'pipeline\n' +
       ' backlog — requests needing a design:\n' +
@@ -78,5 +103,7 @@ export async function observeCommand(repo, args, exec = run) {
       (o.issues.length ? o.issues.map(i => `  #${i.number}  ${i.title}  state=${i.state}${i.via ? ' (' + i.via + ')' : ''}`).join('\n') : none) + '\n'
     )
   }
+  // 2 = state unknown (distinct from 1 = known gaps remain): scripts must not read it as work or rest.
+  if (o.observationFailed) return 2
   return o.neutral ? 0 : 1
 }

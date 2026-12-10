@@ -14,6 +14,30 @@ import { createHash } from 'node:crypto'
 /** @import { PrObservation, PRBacklogObservation, BacklogPR } from './types.d.ts' */
 
 /**
+ * Record that a required read did not yield ground truth. The label is a fixed string
+ * naming the observation family; raw command output (which can carry credentials) is
+ * never kept. Callers that pass no collector keep the historical degrade-to-empty result.
+ * @param {string[] | undefined} failures
+ * @param {string} label
+ * @ref LLP 0002#principle [implements] — a failed read is unknown, not empty
+ */
+function noteFailure(failures, label) {
+  if (failures && !failures.includes(label)) failures.push(label)
+}
+
+/**
+ * Parse a `gh ... --json` list: an array of objects whose `number` is a positive integer.
+ * Anything else (invalid JSON, an object, a malformed row) is a failed observation.
+ * @param {string} out
+ * @returns {any[]}
+ */
+function parseNumberedList(out) {
+  const arr = JSON.parse(out)
+  if (!Array.isArray(arr) || !arr.every(p => p && Number.isInteger(p.number) && p.number > 0)) throw new Error('invalid list')
+  return arr
+}
+
+/**
  * All open PRs, including foreign and draft heads, without a silent list cap.
  * Unknown stays unknown: an API/parse failure cannot authorize a scan or no-op.
  * @param {string} repo
@@ -58,21 +82,22 @@ const PR_VIEW_FIELDS = 'id,number,headRefName,baseRefName,isDraft,mergeable,merg
  * Numbers, head branches, and labels of every open PR. Used to enumerate + classify scope
  * before the per-PR health read (`viewPR`): labels are needed here so a foreign PR carrying
  * `neutral:adopt` is picked up at enumeration (LLP 0025), not just own-head branches. Empty
- * on any gh failure.
+ * on any gh failure, which is also reported through `failures`.
  * @param {string} repo
  * @param {typeof run} [exec]
+ * @param {string[]} [failures]
  * @returns {Promise<Array<{number: number, headRefName: string, labels: string[]}>>}
  */
-export async function listOpenPRs(repo, exec = run) {
+export async function listOpenPRs(repo, exec = run, failures) {
   try {
     const out = await exec('gh', ['pr', 'list', '--state', 'open', '--json', 'number,headRefName,labels', '--limit', '200'], repo)
-    const arr = JSON.parse(out)
-    return Array.isArray(arr) ? arr.map(p => ({
+    return parseNumberedList(out).map(p => ({
       number: p.number,
       headRefName: p.headRefName || '',
       labels: (Array.isArray(p.labels) ? p.labels : []).map(/** @param {any} l */ l => (typeof l === 'string' ? l : l && l.name) || '')
-    })) : []
+    }))
   } catch {
+    noteFailure(failures, 'open PR list')
     return []
   }
 }
@@ -84,19 +109,20 @@ export async function listOpenPRs(repo, exec = run) {
  * `neutral:adopted`. Empty on any gh failure.
  * @param {string} repo
  * @param {typeof run} [exec]
+ * @param {string[]} [failures]
  * @returns {Promise<Array<{number: number, headRefName: string, labels: string[]}>>}
  * @ref LLP 0031 [implements] — observe merged adoptions
  */
-export async function listMergedAdoptPRs(repo, exec = run) {
+export async function listMergedAdoptPRs(repo, exec = run, failures) {
   try {
     const out = await exec('gh', ['pr', 'list', '--state', 'merged', '--label', ADOPT_LABEL, '--json', 'number,headRefName,labels', '--limit', '200'], repo)
-    const arr = JSON.parse(out)
-    return Array.isArray(arr) ? arr.map(p => ({
+    return parseNumberedList(out).map(p => ({
       number: p.number,
       headRefName: p.headRefName || '',
       labels: (Array.isArray(p.labels) ? p.labels : []).map(/** @param {any} l */ l => (typeof l === 'string' ? l : l && l.name) || '')
-    })) : []
+    }))
   } catch {
+    noteFailure(failures, 'merged adoption list')
     return []
   }
 }
@@ -109,20 +135,22 @@ export async function listMergedAdoptPRs(repo, exec = run) {
  * 0002). Newest-first as gh returns them; empty on any gh failure.
  * @param {string} repo
  * @param {typeof run} [exec]
+ * @param {string[]} [failures]
  * @returns {Promise<Array<{number: number, headRefName: string, mergedAt: string|null, closedAt: string|null}>>}
  * @ref LLP 0047#cooldown [implements] — disposition timestamps anchor the cooldown
  */
-export async function listDisposedAutophagyPRs(repo, exec = run) {
+export async function listDisposedAutophagyPRs(repo, exec = run, failures) {
   try {
     const out = await exec('gh', ['pr', 'list', '--state', 'all', '--json', 'number,headRefName,mergedAt,closedAt', '--limit', '200'], repo)
-    const arr = JSON.parse(out)
-    if (!Array.isArray(arr)) return []
+    const arr = parseNumberedList(out)
     return arr
       .map(/** @param {any} p */ p => ({ number: p.number, headRefName: p.headRefName || '', mergedAt: p.mergedAt || null, closedAt: p.closedAt || null }))
       // Disposed ⇔ closedAt set (merged PRs carry both closedAt and mergedAt). Open PRs
       // have neither and are excluded — they are the global gate's job, not the cooldown's.
       .filter(p => p.headRefName.startsWith(AUTOPHAGY_PREFIX) && p.closedAt)
   } catch {
+    // Unknown disposition history must not read as "never run" (no cooldown).
+    noteFailure(failures, 'autophagy disposition history')
     return []
   }
 }
@@ -226,7 +254,9 @@ export async function viewPRMergeQueue(repo, nodeId, exec = run) {
 export async function viewPR(repo, n, exec = run) {
   try {
     const out = await exec('gh', ['pr', 'view', String(n), '--json', PR_VIEW_FIELDS], repo)
-    return normalizePR(JSON.parse(out))
+    const o = JSON.parse(out)
+    if (!o || typeof o !== 'object' || o.number !== n) return null
+    return normalizePR(o)
   } catch {
     return null
   }
@@ -239,18 +269,19 @@ export async function viewPR(repo, n, exec = run) {
  * @param {string} repo
  * @param {string} label
  * @param {typeof run} [exec]
+ * @param {string[]} [failures]
  * @returns {Promise<Array<{number: number, title: string, labels: string[]}>>}
  */
-export async function listLabelledIssues(repo, label, exec = run) {
+export async function listLabelledIssues(repo, label, exec = run, failures) {
   try {
     const out = await exec('gh', ['issue', 'list', '--state', 'open', '--label', label, '--json', 'number,title,labels', '--limit', '200'], repo)
-    const arr = JSON.parse(out)
-    return (Array.isArray(arr) ? arr : []).map(i => ({
+    return parseNumberedList(out).map(i => ({
       number: i.number,
       title: i.title || '',
       labels: (i.labels || []).map(/** @param {any} l */ l => (typeof l === 'string' ? l : l.name) || '')
     }))
   } catch {
+    noteFailure(failures, 'labelled issue list')
     return []
   }
 }
@@ -283,18 +314,19 @@ function normalizePRState(value) {
  * All PR dispositions with the exact head each PR carried. This is lifecycle
  * ground truth, not a ledger: a merged exact integration head is shipped, while a
  * closed-unmerged exact fix head is no longer an active attempt. Failure returns an
- * empty history, conservatively leaving branch-derived work visible.
+ * empty history, conservatively leaving branch-derived work visible, and is reported
+ * through `failures` so a tick that needed it cannot certify rest.
  * @param {string} repo
  * @param {typeof run} [exec]
+ * @param {string[]} [failures]
  * @returns {Promise<import('./types.d.ts').PullRequestHistory[]>}
  * @ref LLP 0063#exact-head-retirement [implements]
  */
-export async function listPRHistory(repo, exec = run) {
+export async function listPRHistory(repo, exec = run, failures) {
   try {
     const fields = 'number,body,headRefName,headRefOid,state'
     const out = await exec('gh', ['pr', 'list', '--state', 'all', '--json', fields, '--limit', '1000'], repo)
-    const arr = JSON.parse(out)
-    return (Array.isArray(arr) ? arr : []).map(p => ({
+    return parseNumberedList(out).map(p => ({
       number: p.number,
       body: p.body || '',
       head: p.headRefName || '',
@@ -302,6 +334,7 @@ export async function listPRHistory(repo, exec = run) {
       state: normalizePRState(p.state)
     }))
   } catch {
+    noteFailure(failures, 'PR history')
     return []
   }
 }

@@ -22,6 +22,8 @@ import { admissionState } from '../admission.js'
 import { selectInitiative } from '../autophagy.js'
 import { listDisposedAutophagyPRs, observePRBacklog } from '../github.js'
 import { readContextSize } from '../context.js'
+import { checkRepositoryContext } from '../observation.js'
+import { guarded } from './observe.js'
 
 /** @import { AdmissionState, IdleBlocker, MemberState, PRBacklogObservation } from '../types.d.ts' */
 
@@ -38,24 +40,31 @@ import { readContextSize } from '../context.js'
  * @param {typeof run} [exec]
  * @param {() => (number|null)} [readCtx]
  * @param {{ now?: number, damped?: string[], backlogSnapshot?: string }} [opts]
- * @returns {Promise<{ idle: boolean, recycle: boolean, initiative: string|null, contextSize: number|null, threshold: number, admission: AdmissionState, blockers: IdleBlocker[], members: MemberState[], prBacklog: PRBacklogObservation|null }>}
+ * @returns {Promise<{ idle: boolean, recycle: boolean, initiative: string|null, contextSize: number|null, threshold: number, admission: AdmissionState, blockers: IdleBlocker[], members: MemberState[], prBacklog: PRBacklogObservation|null, observationFailed: boolean, observationFailures: string[] }>}
  */
 export async function collectIdle(repo, exec = run, readCtx = readContextSize, { now = Date.now(), damped = [], backlogSnapshot } = {}) {
   const config = loadConfig(repo)
   const { contextRecycleThreshold: threshold, maxActiveWork } = config
-  const [{ backlog }, implementable, prs, issues, disposed, prBacklog] = await Promise.all([
-    collectBacklog(repo),
-    collectImplementable(repo, exec),
-    collectPRs(repo, exec),
-    collectIssues(repo, exec),
-    listDisposedAutophagyPRs(repo, exec),
+  // Unknown is not empty (LLP 0002): any required read that fails lands here and blocks
+  // idle, recycle, every initiative and admission, whatever the other reads returned.
+  /** @type {string[]} */
+  const failures = []
+  await checkRepositoryContext(repo, failures, exec)
+  const [backlog, implementable, prs, issues, disposed, prBacklog] = await Promise.all([
+    guarded(failures, 'LLP backlog', async () => (await collectBacklog(repo)).backlog, /** @type {import('../types.d.ts').Llp[]} */ ([])),
+    guarded(failures, 'implementable designs', () => collectImplementable(repo, exec), []),
+    collectPRs(repo, exec, failures),
+    collectIssues(repo, exec, undefined, failures),
+    listDisposedAutophagyPRs(repo, exec, failures),
     config.autophagy.prBacklog ? observePRBacklog(repo, exec) : Promise.resolve(null)
   ])
+  // The PR-backlog audit is only an input when enabled; then its failure is unknown too.
+  if (prBacklog?.error) failures.push('PR backlog')
   // After the PR observation: `create-pr` vs "rollup in flight" needs the open heads.
   // @ref LLP 0052#idle-extension [implements] — the idle predicate sees change-set gaps
-  const changesets = await collectChangeSets(repo, exec, { openHeads: new Set(prs.map(p => p.head)) })
-  const { idle, blockers } = idleState({ backlog, implementable, changesets, prs, issues })
-  const admission = admissionState({ changesets, prs, issues }, maxActiveWork)
+  const changesets = await collectChangeSets(repo, exec, { openHeads: new Set(prs.map(p => p.head)), failures })
+  const { idle, blockers } = idleState({ failures, backlog, implementable, changesets, prs, issues })
+  const admission = admissionState({ changesets, prs, issues }, maxActiveWork, failures)
   const contextSize = readCtx()
   const recycle = idle && contextSize !== null && contextSize > threshold
   // @ref LLP 0079#damping [implements] — new PRs/replies/base movement invalidate the hint
@@ -71,7 +80,7 @@ export async function collectIdle(repo, exec = run, readCtx = readContextSize, {
   // Context recycle creates no repo work and may still run while intake is paused.
   // @ref LLP 0060#admission-control [implements]
   const initiative = recycle ? 'recycle' : (idle && admission.open ? member : null)
-  return { idle, recycle, initiative, contextSize, threshold, admission, blockers, members, prBacklog }
+  return { idle, recycle, initiative, contextSize, threshold, admission, blockers, members, prBacklog, observationFailed: failures.length > 0, observationFailures: failures }
 }
 
 /**
@@ -93,6 +102,7 @@ export async function idleCommand(repo, args, exec = run, readCtx = readContextS
     process.stdout.write(JSON.stringify(s, null, 2) + '\n')
   } else {
     const ctx = s.contextSize === null ? 'unmeasured' : `${s.contextSize} tok`
+    if (s.observationFailed) process.stdout.write(`observation failed: ${s.observationFailures.join(', ')} — state unknown\n`)
     process.stdout.write(`idle=${s.idle} initiative=${s.initiative ?? 'none'} context=${ctx} (T=${s.threshold}) admission=${s.admission.used}/${s.admission.limit}\n`)
     if (!s.idle) {
       for (const b of s.blockers) process.stdout.write(`  blocker: ${b.family} ${b.target} — ${b.reason}\n`)
@@ -100,5 +110,6 @@ export async function idleCommand(repo, args, exec = run, readCtx = readContextS
       for (const m of s.members) process.stdout.write(`  ${m.id}: ${m.eligible ? 'eligible' : 'ineligible'} — ${m.reason}\n`)
     }
   }
-  return 0
+  // Distinct from a healthy tick (0): an unknown state is scriptably non-success.
+  return s.observationFailed ? 2 : 0
 }

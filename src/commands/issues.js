@@ -17,17 +17,21 @@ import { FIX_LABEL } from '../config.js'
  * @param {string} repo
  * @param {typeof run} [exec]
  * @param {string} [label]
+ * @param {string[]} [failures] collects observation families that could not be read
  * @returns {Promise<IssueFixState[]>}
  */
-export async function collectIssues(repo, exec = run, label = FIX_LABEL) {
-  const issues = await listLabelledIssues(repo, label, exec)
+export async function collectIssues(repo, exec = run, label = FIX_LABEL, failures) {
+  const issues = await listLabelledIssues(repo, label, exec, failures)
   if (!issues.length) return []
   /** @type {import('../types.d.ts').BranchTip[]} */
   let branches = []
   try {
     branches = await branchTipsWithPrefix(repo, 'fix', exec)
-  } catch { /* not a git repo / no fix branches — none observed */ }
-  const prs = await listPRHistory(repo, exec)
+  } catch {
+    // for-each-ref succeeds on zero matches, so a throw is a real failure: unknown, not none.
+    if (failures && !failures.includes('fix branch list')) failures.push('fix branch list')
+  }
+  const prs = await listPRHistory(repo, exec, failures)
   return issues.map(i => ({ number: i.number, title: i.title, ...classifyIssue(i.number, { branches, prs, labels: i.labels }) }))
 }
 

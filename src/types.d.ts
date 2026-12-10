@@ -328,6 +328,8 @@ export interface AdmissionState {
   used: number
   available: number
   open: boolean
+  /** False when a required observation failed: `used` is then only a lower bound. */
+  known: boolean
   active: AdmissionSurface[]
   frozen: AdmissionSurface[]
   reason: string
